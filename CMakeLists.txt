@@ -56,6 +56,7 @@ if (${bldtest})
             tests/stealing_priorities.cpp
             tests/priority_mono.cpp
             tests/legato_playback.cpp
+            tests/auto_legato.cpp
             tests/piano_mode.cpp
             tests/repeated_key_mode.cpp
             tests/midi1_to_vm.cpp

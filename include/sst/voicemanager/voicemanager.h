@@ -188,8 +188,12 @@ template <typename Cfg, typename Responder, typename MonoResponder> struct Voice
         ON_RELEASE_TO_HIGHEST = 1 << 3, ///< release to highest
         ON_RELEASE_TO_LOWEST = 1 << 4,  ///< release to lowest
 
+        MONO_AUTO_LEGATO = 1 << 5, ///< Move the playing voice while a key or the sustain pedal
+                                   ///< holds it; otherwise trigger a new voice as MONO_RETRIGGER
+
         NATURAL_MONO = MONO_RETRIGGER | ON_RELEASE_TO_LATEST, ///< What a 'mono' button would do
         NATURAL_LEGATO = MONO_LEGATO | ON_RELEASE_TO_LATEST,  ///< What a 'legato' button would do
+        NATURAL_AUTO_LEGATO = MONO_AUTO_LEGATO | ON_RELEASE_TO_LATEST,
     };
 
     /**
