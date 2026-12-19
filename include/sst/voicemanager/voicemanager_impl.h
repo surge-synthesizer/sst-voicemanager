@@ -572,10 +572,21 @@ struct VoiceManager<Cfg, Responder, MonoResponder>::Details
         };
 
         findBestKey(false);
+        bool destHeldBySustain{false};
         if (dch < 0)
+        {
             findBestKey(true);
+            destHeldBySustain = dch >= 0;
+        }
 
-        if (ft & static_cast<uint64_t>(MonoPlayModeFeatures::MONO_RETRIGGER) && dch >= 0 && dk >= 0)
+        // auto legato moves a voice still held, and otherwise starts fresh as mono does
+        auto autoLegato = isAutoLegato(polyGroup);
+        auto autoMoves = autoLegato && anyGatedVoiceIn(polyGroup);
+        auto doRetrigger = (ft & static_cast<uint64_t>(MonoPlayModeFeatures::MONO_RETRIGGER)) ||
+                           (autoLegato && !autoMoves);
+        auto doMove = (ft & static_cast<uint64_t>(MonoPlayModeFeatures::MONO_LEGATO)) || autoMoves;
+
+        if (doRetrigger && dch >= 0 && dk >= 0)
         {
             // Need to know the velocity and the port
             VML("- retrigger Note " << dch << " " << dk << " " << dvel);
@@ -664,8 +675,7 @@ struct VoiceManager<Cfg, Responder, MonoResponder>::Details
             vm.responder.endVoiceCreationTransaction(port, dch, dk, dnid, dvel);
         }
 
-        else if (ft & static_cast<uint64_t>(MonoPlayModeFeatures::MONO_LEGATO) && dch >= 0 &&
-                 dk >= 0)
+        else if (doMove && dch >= 0 && dk >= 0)
         {
             VML("- Move notes in group " << polyGroup << " to " << dch << "/" << dk);
             for (auto &v : voiceInfo)
@@ -676,6 +686,12 @@ struct VoiceManager<Cfg, Responder, MonoResponder>::Details
                     {
                         VML("- Move gated voice");
                         vm.responder.moveVoice(v.activeVoiceCookie, port, dch, dk, dvel);
+                        v.gatedDueToSustain = destHeldBySustain;
+                    }
+                    else if (autoLegato)
+                    {
+                        // released before this phrase, so it keeps releasing where it is
+                        continue;
                     }
                     else
                     {
@@ -713,6 +729,58 @@ struct VoiceManager<Cfg, Responder, MonoResponder>::Details
             }
         }
         return false;
+    }
+
+    bool isAutoLegato(uint64_t polyGroup) const
+    {
+        return group(polyGroup).playModeFeatures &
+               static_cast<uint64_t>(MonoPlayModeFeatures::MONO_AUTO_LEGATO);
+    }
+
+    // note off and release-to-held moves treat auto legato as legato
+    bool movesOnRelease(uint64_t polyGroup) const
+    {
+        return group(polyGroup).playModeFeatures &
+               (static_cast<uint64_t>(MonoPlayModeFeatures::MONO_LEGATO) |
+                static_cast<uint64_t>(MonoPlayModeFeatures::MONO_AUTO_LEGATO));
+    }
+
+    // gated includes held by the sustain pedal
+    bool anyGatedVoiceIn(uint64_t polyGroup) const
+    {
+        for (const auto &v : voiceInfo)
+            if (v.activeVoiceCookie && v.polyGroup == polyGroup && v.gated)
+                return true;
+        return false;
+    }
+
+    // pedal up means nothing on its channels is held by sustain any more
+    void forgetSustainHeldKeys(int16_t port, int16_t channel)
+    {
+        auto &ks = keyStateByPort[port];
+        for (int ch = 0; ch < 16; ++ch)
+        {
+            if (channel >= 0 && ch != channel)
+                continue;
+            for (int k = 0; k < 128; ++k)
+            {
+                auto &cell = ks[ch][k];
+                bool erased{true};
+                while (erased)
+                {
+                    erased = false;
+                    for (auto it = cell.begin(); it != cell.end(); ++it)
+                    {
+                        if (it->second.heldBySustain)
+                        {
+                            cell.erase(it);
+                            erased = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     void debugDumpKeyState(int port) const
@@ -1006,8 +1074,11 @@ bool VoiceManager<Cfg, Responder, MonoResponder>::processNoteOnEvent(
     for (const auto &mpg : monoGroups)
     {
         VML("- Would steal all voices in " << mpg);
-        auto isLegato = details.group(mpg).playModeFeatures &
-                        static_cast<uint64_t>(MonoPlayModeFeatures::MONO_LEGATO);
+        auto autoLegato = details.isAutoLegato(mpg);
+        // auto legato is legato while a key or the pedal holds the voice, mono otherwise
+        bool isLegato = (details.group(mpg).playModeFeatures &
+                         static_cast<uint64_t>(MonoPlayModeFeatures::MONO_LEGATO)) ||
+                        (autoLegato && details.anyGatedVoiceIn(mpg));
         VML("- IsLegato : " << isLegato);
         if (isLegato)
         {
@@ -1016,6 +1087,10 @@ bool VoiceManager<Cfg, Responder, MonoResponder>::processNoteOnEvent(
             {
                 if (v.activeVoiceCookie && v.polyGroup == mpg)
                 {
+                    // a voice released before this phrase keeps releasing where it is
+                    if (autoLegato && !v.gated)
+                        continue;
+
                     VML("  - Moving existing voice " << &v << " " << v.activeVoiceCookie << " to "
                                                      << key << " (" << v.gated << ")");
 
@@ -1054,6 +1129,7 @@ bool VoiceManager<Cfg, Responder, MonoResponder>::processNoteOnEvent(
                         v.channel = channel;
                         v.key = key;
                         v.gated = true;
+                        v.gatedDueToSustain = false;
                     }
 
                     // Whether or not the voice moved, no new voice is created for this note.
@@ -1320,8 +1396,7 @@ void VoiceManager<Cfg, Responder, MonoResponder>::processNoteOffEvent(
                                                     << vi.gated);
             if (details.group(vi.polyGroup).playMode == PlayMode::MONO_NOTES)
             {
-                if (details.group(vi.polyGroup).playModeFeatures &
-                    static_cast<uint64_t>(MonoPlayModeFeatures::MONO_LEGATO))
+                if (details.movesOnRelease(vi.polyGroup))
                 {
                     bool anyOtherOption = details.anyKeyHeldFor(port, vi.polyGroup, channel, key);
                     VML("- AnoyOther check for legato at "
@@ -1483,38 +1558,32 @@ void VoiceManager<Cfg, Responder, MonoResponder>::updateSustainPedal(
                 VML("- Checking " << vi.gated << " " << vi.gatedDueToSustain << " " << vi.key);
                 if (vi.gatedDueToSustain && vi.matches(port, channelMatch, -1, -1))
                 {
+                    details.keyStateByPort[vi.port][vi.channel][vi.key].clear();
+
                     if (details.group(vi.polyGroup).playMode == PlayMode::MONO_NOTES)
                     {
                         retriggerGroups.insert(vi.polyGroup);
-                        responder.releaseVoice(vi.activeVoiceCookie, 0);
-                    }
-                    else
-                    {
-                        responder.releaseVoice(vi.activeVoiceCookie, 0);
-                    }
 
-                    details.keyStateByPort[vi.port][vi.channel][vi.key].clear();
+                        // a key still down keeps an auto legato phrase going, so it moves there
+                        if (details.isAutoLegato(vi.polyGroup) &&
+                            details.anyKeyHeldFor(vi.port, vi.polyGroup, -1, -1))
+                        {
+                            vi.gatedDueToSustain = false;
+                            continue;
+                        }
+                    }
+                    responder.releaseVoice(vi.activeVoiceCookie, 0);
 
                     VML("- Gated to False ***");
                     vi.gated = false;
                     vi.gatedDueToSustain = false;
                 }
             }
+
+            details.forgetSustainHeldKeys(port, channelMatch);
+
             for (const auto &rtg : retriggerGroups)
             {
-                auto &ks = details.keyStateByPort[port];
-                for (int ch = 0; ch < 16; ++ch)
-                {
-                    for (int k = 0; k < 128; ++k)
-                    {
-                        auto ksp = ks[ch][k].find(rtg);
-                        if (ksp != ks[ch][k].end() && ksp->second.heldBySustain)
-                        {
-                            ks[ch][k].erase(ksp);
-                        }
-                    }
-                }
-
                 details.doMonoRetrigger(port, rtg);
             }
         }

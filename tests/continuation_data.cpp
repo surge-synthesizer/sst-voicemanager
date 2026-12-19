@@ -429,6 +429,34 @@ TEST_CASE("Continuation Data - Legato Move Does Not Start A New Voice")
                                     { return v.key() == 62 && !v.receivedFromPlayingVoice; }) == 1);
 }
 
+TEST_CASE("Continuation Data - Auto Legato Gap Hands Off To The New Voice")
+{
+    auto tp = CTP();
+    auto &vm = tp.voiceManager;
+    vm.setPlaymode(0, vm_t::PlayMode::MONO_NOTES,
+                   static_cast<uint64_t>(vm_t::MonoPlayModeFeatures::NATURAL_AUTO_LEGATO));
+
+    vm.processNoteOnEvent(0, 0, 60, -1, 0.8f, 0.f);
+    vm.processNoteOnEvent(0, 0, 62, -1, 0.8f, 0.f);
+    REQUIRE_VOICE_COUNTS(1, 1);
+    REQUIRE(tp.activeVoicesMatching([](const CTP::Voice &v)
+                                    { return v.key() == 62 && !v.receivedFromPlayingVoice; }) == 1);
+
+    vm.processNoteOffEvent(0, 0, 60, -1, 0.f);
+    vm.processNoteOffEvent(0, 0, 62, -1, 0.f);
+    REQUIRE_VOICE_COUNTS(1, 0);
+
+    // the released voice started on 60, so it donates 6000
+    vm.processNoteOnEvent(0, 0, 64, -1, 0.8f, 0.f);
+    REQUIRE_VOICE_COUNTS(1, 1);
+    REQUIRE(tp.activeVoicesMatching(
+                [](const CTP::Voice &v)
+                {
+                    return v.key() == 64 && v.receivedFromPlayingVoice &&
+                           v.receivedContData == 6000;
+                }) == 1);
+}
+
 TEST_CASE("Continuation Data - Release To No Held Key Releases Cleanly")
 {
     INFO("When a mono voice is released with no other keys held, it decays normally and no "
